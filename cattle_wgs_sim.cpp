@@ -1,7 +1,7 @@
 // cattle_wgs_sim.cpp - phased WGS genotypes for cattle founders and their progeny
 //
 // Author:  Roy Costilla, Cawthron Institute, New Zealand
-// Version: 1.0
+// Version: 1.1
 // Date:    December 2026
 //
 // Build:  g++ -O3 -march=native -std=c++17 -fopenmp cattle_wgs_sim.cpp -lz -o cattle_wgs_sim
@@ -18,6 +18,7 @@
 //  * Meiosis: Poisson(length in Morgans) crossovers per chromosome, 1 cM/Mb, no interference.
 //  * GT is paternal|maternal in progeny.
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -36,10 +37,27 @@ static const int CHRLEN[29] = {158534110,136231102,121005158,120000601,120089316
  63449741,71974595,69862954,60773035,52498615,62317253,42350435,51992305,45612108,45940150,51098607};
 
 #define SIM_AUTHOR  "Roy Costilla, Cawthron Institute, New Zealand"
-#define SIM_VERSION "1.0"
+#define SIM_VERSION "1.1"
 #define SIM_DATE    "Dec 2026"     // date of this version
 
 static void die(const string& m){ fprintf(stderr,"error: %s\n",m.c_str()); exit(1); }
+
+// option values: the whole text must be a number, so 1e6, 30k or 5,000 are errors rather than misread
+static long to_int(const string& opt,const char* v){
+  char* e; errno=0; long x=strtol(v,&e,10);
+  if(e==v||*e||errno) die(opt+" needs a whole number written in digits, got '"+v+"'");
+  return x;
+}
+static double to_num(const string& opt,const char* v){
+  char* e; double x=strtod(v,&e);
+  if(e==v||*e||!std::isfinite(x)) die(opt+" needs a number, got '"+v+"'");
+  return x;
+}
+static uint64_t to_seed(const string& opt,const char* v){
+  char* e; errno=0; uint64_t x=strtoull(v,&e,10);
+  if(*v<'0'||*v>'9'||*e||errno) die(opt+" needs a whole number of 0 or more, got '"+v+"'");
+  return x;
+}
 
 // compress a buffer into a series of BGZF blocks appended to out
 static void bgzf(const char* in, size_t n, string& out, int level){
@@ -64,7 +82,7 @@ static const char HELP[]=R"HELP(
 ********************************************************************
 cattle_wgs_sim 
 Simulate phased WGS genotypes for cattle founders and their progeny
-Version 1.0 (Dec 2026) 
+Version 1.1 (Dec 2026) 
 Author: Roy Costilla, Cawthron Institute, New Zealand
 ********************************************************************
 
@@ -134,18 +152,20 @@ NOTES
 
 int main(int argc,char**argv){
   long nfound=5000, nsire=250, nprog=30000, nsnp=10000000, K=1024; double segkb=500, ldkb=250;
-  uint64_t seed=2026; int threads=omp_get_max_threads(), level=4; string out="sim";
+  uint64_t seed=2026; long threads=omp_get_max_threads(), level=4; string out="sim";
   for(int i=1;i<argc;i+=2)   // help wins wherever it is an option name
     if(!strcmp(argv[i],"-h")||!strcmp(argv[i],"--help")){ fputs(HELP,stdout); return 0; }
   for(int i=1;i<argc;i+=2){
     string a=argv[i]; if(i+1>=argc) die("missing value for "+a+" (see --help)"); const char* v=argv[i+1];
-    if(a=="--founders") nfound=atol(v); else if(a=="--sires") nsire=atol(v); else if(a=="--progeny") nprog=atol(v);
-    else if(a=="--snps") nsnp=atol(v); else if(a=="--ancestors") K=atol(v); else if(a=="--seg-kb") segkb=atof(v);
-    else if(a=="--ld-kb") ldkb=atof(v); else if(a=="--seed") seed=strtoull(v,0,10); else if(a=="--threads") threads=atoi(v);
-    else if(a=="--level") level=atoi(v); else if(a=="--out") out=v; else die("unknown option "+a+" (see --help)");
+    if(a=="--founders") nfound=to_int(a,v); else if(a=="--sires") nsire=to_int(a,v); else if(a=="--progeny") nprog=to_int(a,v);
+    else if(a=="--snps") nsnp=to_int(a,v); else if(a=="--ancestors") K=to_int(a,v); else if(a=="--seg-kb") segkb=to_num(a,v);
+    else if(a=="--ld-kb") ldkb=to_num(a,v); else if(a=="--seed") seed=to_seed(a,v); else if(a=="--threads") threads=to_int(a,v);
+    else if(a=="--level") level=to_int(a,v); else if(a=="--out") out=v; else die("unknown option "+a+" (see --help)");
   }
   if(nsire<1||nsire>=nfound) die("need 0 < sires < founders");
   if(K<2||nsnp<29||segkb<=0||ldkb<=0||nprog<1||threads<1) die("bad parameter");
+  if(threads>4096) die("--threads is too large");
+  if(level<0||level>9) die("--level must be 0 to 9");
   omp_set_num_threads(threads);
 
   // allocate SNPs to chromosomes (exact total)
@@ -178,7 +198,7 @@ int main(int argc,char**argv){
   fprintf(ped,"id\tsire\tdam\tsex\n");
   for(long i=0;i<nfound;i++) fprintf(ped,"FND%06ld\t0\t0\t%c\n",i+1,i<nsire?'M':'F');
   for(long i=0;i<nprog;i++) fprintf(ped,"PRG%06ld\tFND%06u\tFND%06u\t%c\n",i+1,sire[i]+1,dam[i]+1,(prng()&1)?'M':'F');
-  fclose(ped);
+  if(ferror(ped)|fclose(ped)) die("write failed (disk full?)");
 
   FILE* ff=fopen((out+".founders.vcf.gz").c_str(),"wb"); FILE* fp=fopen((out+".progeny.vcf.gz").c_str(),"wb");
   if(!ff||!fp) die("cannot open output");
